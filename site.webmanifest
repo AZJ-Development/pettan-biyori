@@ -1,0 +1,16 @@
+{
+  "name": "ゴンとルナの ぺったんびより",
+  "short_name": "ぺったんびより",
+  "lang": "ja",
+  "description": "クマのゴンとうさぎのルナと、森、空、月でリズムに合わせてお餅つき。",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "theme_color": "#68bde8",
+  "background_color": "#68bde8",
+  "icons": [
+    {"src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"}
+  ]
+}
