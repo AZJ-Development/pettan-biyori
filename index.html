@@ -343,6 +343,9 @@ header{left:max(calc(50% - 48vw + env(safe-area-inset-left)), -50cqw);right:max(
 @keyframes fadeTitle{from{opacity:0;transform:translateY(1.8dvh);letter-spacing:.3em}to{opacity:1;transform:translateY(0)}}
 @media(min-aspect-ratio:78/100){#endTitle{top:29%}#afterFilm{bottom:3.5%}.filmButton{padding:2.02cqw 4.1cqw}}
 @media(prefers-reduced-motion:reduce){#endTitle{animation:none}}
+
+#sound.retry{position:relative;color:#81330b;background:#ffdf68;border-color:#fff5cd;box-shadow:0 .9cqw #d46a00,0 0 0 .85cqw #ffe06688}
+#sound.retry::after{content:"おとを だす";position:absolute;right:-1cqw;top:calc(100% + 1.5cqw);background:#fff8db;border:.46cqw solid #ffc839;border-radius:5cqw;white-space:nowrap;font-size:3.18cqw;padding:.74cqw 1.65cqw;pointer-events:none}
 </style>
 </head>
 <body>
@@ -507,7 +510,8 @@ header{left:max(calc(50% - 48vw + env(safe-area-inset-left)), -50cqw);right:max(
   let ctx, master, music, hiss, timer, step=0, epoch=null;
   let stage=1, mode='home', muted=false, paused=false, hidden=document.hidden;
   const lanes=new Map(), recent=new Map();
-  const enabled=()=>ctx && !muted && !paused && !hidden;
+  const wanted=()=>!muted && !paused && !hidden;
+  const enabled=()=>ctx && ctx.state!=='closed' && wanted();
   const playing=()=>enabled() && !['home','fly','rocket','again','end'].includes(mode);
   const picnic=()=>mode==='pick'||mode==='eat'||mode==='yum';
   const hz=midi=>440*2**((midi-69)/12);
@@ -888,31 +892,158 @@ header{left:max(calc(50% - 48vw + env(safe-area-inset-left)), -50cqw);right:max(
       music=makeBus();
       if(epoch===null)epoch=performance.now()+85;
       step=0;
-      timer=setInterval(schedule,60);
+      timer=setInterval(()=>{verify();if(!blocked)schedule()},60);
     }
     schedule();
   }
-  function resume(){
-    if(ctx && ctx.state!=='running' && ctx.state!=='closed'){
-      try{ctx.resume().catch(()=>{})}catch{}
-    }
+  // Claim multimedia playback only after a gesture, never on page load.
+  // Restore the previous session when the game gives up the audio output.
+  const ios=/iP(hone|ad|od)/.test(navigator.userAgent) ||
+    (navigator.platform==='MacIntel' && navigator.maxTouchPoints>1);
+  let session,priorType,player,stream,mediaTimeout,legacyFailed=false;
+  let requested=false,blocked=false,checkTimer=0,clock=0,clockAt=0;
+  function markBlocked(value){
+    if(blocked===value)return;
+    blocked=value;
+    document.dispatchEvent(new Event('mochi-audio-state'));
   }
-  // Called from the first tap. No context, timers or sound before that tap.
-  function unlock(){
-    if(!ctx){
+  function usePlayback(){
+    if(session)return;
+    try{
+      const s=navigator.audioSession;
+      if(!s || !('type' in s))return;
+      priorType=s.type;s.type='playback';
+      if(s.type==='playback')session=s;
+    }catch{} // Some embedded browsers expose a read-only audio session.
+  }
+  function detachPlayer(){
+    clearTimeout(mediaTimeout);
+    if(!player)return;
+    player.pause();player.srcObject=null;
+    stream.stream.getTracks().forEach(track=>track.stop());
+    player=stream=null;
+  }
+  function release(){
+    clearTimeout(checkTimer);checkTimer=0;
+    clearTimeout(mediaTimeout);
+    if(player)player.pause();
+    try{if(session?.type==='playback')session.type=priorType}catch{}
+    session=null;
+  }
+  // Older iOS without AudioSession can play the actual mix through an
+  // inline media element. Only one output is connected at a time.
+  function route(){
+    if(!session && ios && !legacyFailed && ctx.createMediaStreamDestination){
       try{
-        ctx=new (window.AudioContext||window.webkitAudioContext)({latencyHint:'interactive'});
-        master=ctx.createGain();master.gain.value=.85;master.connect(ctx.destination);
-        hiss=ctx.createBuffer(1,ctx.sampleRate,ctx.sampleRate);
-        const buf=hiss.getChannelData(0);
-        for(let i=0;i<buf.length;i++)buf[i]=Math.random()*2-1;
-        ctx.onstatechange=()=>{if(ctx.state==='running')schedule()};
-        for(const evt of ['pointerdown','touchend','keydown'])
-          document.addEventListener(evt,resume,{capture:true,passive:true});
-      }catch{ctx=null;return}
+        stream=ctx.createMediaStreamDestination();
+        player=new Audio();
+        player.setAttribute('playsinline','');
+        player.srcObject=stream.stream;
+        master.connect(stream);
+        return;
+      }catch{detachPlayer();legacyFailed=true}
     }
-    resume();update();
+    master.connect(ctx.destination);
   }
+  function playStream(){
+    if(!player||!player.paused)return;
+    const output=player;
+    const direct=()=>{
+      if(output!==player||!wanted())return;
+      legacyFailed=true;
+      master.disconnect();detachPlayer();master.connect(ctx.destination);
+    };
+    clearTimeout(mediaTimeout);
+    mediaTimeout=setTimeout(direct,1400);
+    try{
+      output.play().then(()=>{if(output===player)clearTimeout(mediaTimeout)},direct);
+    }catch{direct()}
+  }
+  // A WebKit context may say "running" while its clock is frozen. Wait for
+  // real progress, including after an app switch, before clearing a failure.
+  function verify(){
+    if(!ctx||!wanted())return;
+    const now=performance.now();
+    if(ctx.state==='running' && ctx.currentTime>clock){
+      clock=ctx.currentTime;clockAt=now;markBlocked(false);
+    }else if(now-clockAt>900)markBlocked(true);
+  }
+  function watch(restart=false){
+    // A new interruption gets a full check window, even if the previous
+    // startup probe is still pending when the music timer is stopped.
+    if(checkTimer&&!restart)return;
+    clearTimeout(checkTimer);
+    clock=ctx.currentTime;clockAt=performance.now();
+    checkTimer=setTimeout(()=>{checkTimer=0;verify()},1050);
+  }
+  function discard(){
+    const old=ctx;
+    if(!old)return;
+    clearTimeout(checkTimer);checkTimer=0;
+    old.onstatechange=null;
+    clearInterval(timer);timer=0;
+    music=null;lanes.clear();recent.clear();
+    for(const key of Object.keys(colors))delete colors[key];
+    try{master?.disconnect()}catch{}
+    detachPlayer();
+    ctx=master=hiss=null;
+    try{if(old.state!=='closed')old.close().catch(()=>{})}catch{}
+  }
+  function openContext(){
+    const Audio=window.AudioContext||window.webkitAudioContext;
+    try{ctx=new Audio({latencyHint:'interactive'})}catch{ctx=new Audio()}
+    master=ctx.createGain();master.gain.value=.85;
+    route();
+    hiss=ctx.createBuffer(1,ctx.sampleRate,ctx.sampleRate);
+    const buf=hiss.getChannelData(0);
+    for(let i=0;i<buf.length;i++)buf[i]=Math.random()*2-1;
+    const instance=ctx;
+    ctx.onstatechange=()=>{
+      if(ctx!==instance||!wanted())return;
+      if(ctx.state==='closed'){discard();release();markBlocked(true);return}
+      if(ctx.state!=='running')stopAll();
+      else update();
+      watch(true);
+    };
+  }
+  function unlock(){
+    if(!wanted())return;
+    requested=true;
+    if(ctx?.state==='closed'||blocked)discard();
+    const fresh=!ctx;
+    usePlayback();
+    try{
+      if(fresh)openContext();
+    }catch{
+      discard();release();markBlocked(true);return;
+    }
+    if(fresh||ctx.state!=='running'){
+      // Resume and start a buffer synchronously in the trusted input event.
+      // Never await a resume promise: Safari may leave it pending.
+      const instance=ctx;
+      try{instance.resume()?.catch(()=>{if(ctx===instance&&wanted()&&instance.state!=='running')markBlocked(true)})}catch{}
+      try{
+        const prime=instance.createBufferSource();
+        prime.buffer=instance.createBuffer(1,1,instance.sampleRate);
+        prime.connect(master);prime.onended=()=>prime.disconnect();prime.start(0);
+      }catch{}
+      markBlocked(false);watch();
+    }
+    playStream();update();
+  }
+  function foreground(){
+    hidden=document.hidden;
+    if(hidden){release();stopAll()}
+    else if(requested&&wanted()&&!['home','end','again'].includes(mode))unlock();
+  }
+  // The end of a touch is the activation event on touch-only browsers.
+  // Retrying here also covers gestures whose synthetic click was suppressed.
+  function retry(e){
+    if(requested && wanted() && ctx && ctx.state!=='running' &&
+       !blocked && !e.target.closest?.('#sound'))unlock();
+  }
+  for(const event of ['touchend','pointerup','keydown'])
+    document.addEventListener(event,retry,{capture:true,passive:true});
   function sync(s,epochMs){
     s=stageNumber(s);
     if(!Number.isFinite(epochMs))return;
@@ -939,6 +1070,7 @@ header{left:max(calc(50% - 48vw + env(safe-area-inset-left)), -50cqw);right:max(
       picnicOffset=performance.now()+95-epoch;
     }
     mode=m;update();
+    if(m==='end'||m==='home')release();
   }
   function fx(name,count=1,atMs){
     if(!enabled())return;
@@ -1083,11 +1215,23 @@ header{left:max(calc(50% - 48vw + env(safe-area-inset-left)), -50cqw);right:max(
         [0,4,7,12].forEach((o,i)=>pluck(b,t+1.25+.034*i,r+o,1.15,.097,3));break;
     }
   }
-  document.addEventListener('visibilitychange',()=>{hidden=document.hidden;update()});
+  document.addEventListener('visibilitychange',foreground);
+  window.addEventListener('pagehide',()=>{hidden=true;release();stopAll()});
+  window.addEventListener('pageshow',foreground);
   window.mochiAudio={
     bpms,unlock,scene,fx,sync,
-    mute(v){muted=!!v;if(!muted)resume();update()},
-    pause(v){paused=!!v;if(!paused)resume();update()}
+    get blocked(){return blocked},
+    mute(v){
+      const wasMuted=muted;
+      muted=!!v;
+      if(muted){release();stopAll();markBlocked(false)}
+      else if(wasMuted)unlock();
+    },
+    pause(v){
+      paused=!!v;
+      if(paused){release();stopAll()}
+      else if(!muted){unlock();if(ctx)watch()}
+    }
   };
 })();
 </script>
@@ -5199,14 +5343,20 @@ function resetClock(){
  stamp=performance.now();
 }
 function soundIcon(){
- $('sound').setAttribute('aria-pressed',String(!muted));
+ const button=$('sound'),retry=!muted&&audioGame.blocked;
+ button.classList.toggle('retry',retry);
+ button.setAttribute('aria-pressed',String(!muted&&!retry));
+ button.setAttribute('aria-label',retry?'おとを もういちど だす':muted?'おとを だす':'おとを けす');
  $('wave').setAttribute('d',muted?'M25 14L33 22 M25 22L33 14':'M24 12Q30 18 24 24 M28 7Q39 18 28 29');
- audioGame.mute(muted);
 }
+document.addEventListener('mochi-audio-state',soundIcon);
 try{muted=localStorage.getItem('pettan-muted')==='yes'}catch{}
-soundIcon();
+audioGame.mute(muted);soundIcon();
 $('sound').onclick=()=>{
- audioGame.unlock();muted=!muted;soundIcon();
+ if(!muted&&audioGame.blocked){
+  audioGame.unlock();audioGame.fx('tap');return;
+ }
+ muted=!muted;audioGame.mute(muted);soundIcon();
  try{localStorage.setItem('pettan-muted',muted?'yes':'no')}catch{}
  if(!muted)audioGame.fx('tap');
 };
@@ -5551,6 +5701,9 @@ $('strike').onpointerdown=e=>{
  if(mode==='wait'||mode==='go'){e.preventDefault();press(performance.now())}
 };
 $('strike').onclick=e=>{if(e.detail===0&&(mode==='wait'||mode==='go'))press()};
+$('act').addEventListener('touchend',()=>{
+ if(ready&&!paused&&(mode==='home'||mode==='again'))audioGame.unlock();
+},{passive:true});
 $('act').onclick=()=>{if(['home','again'].includes(mode))press()};
 function updateDrag(value){
  drag=value;
@@ -5608,7 +5761,7 @@ function resume(){
 }
 $('pause').onpointerdown=e=>{if(e.isPrimary&&e.button===0){e.preventDefault();pause()}};
 $('pause').onclick=pause;
-$('resume').onclick=()=>{audioGame.unlock();resume()};
+$('resume').onclick=resume;
 $('home').onclick=()=>{
  resume();st=1;n=0;flavor=combo=drag=assist=0;obstacle='';$('fx').replaceChildren();
  state('home','スイ〜ッ！ ぺったん！','はじめる','','play');
